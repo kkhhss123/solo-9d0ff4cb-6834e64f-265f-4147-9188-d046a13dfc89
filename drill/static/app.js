@@ -111,11 +111,25 @@ const SHARD_STATUS_TEXT = {
   retired_detached: ["状态：退役库已移走归档（DETACHED），历史已并入保留库", "status-retired_detached"],
 };
 
+const STATS_SOURCE_TEXT = {
+  initialized: "计数口径：空账初始化，随入账事务递增（刷新不重扫）",
+  backfill: "计数口径：旧卷首次接入已一次性补齐 · 此后刷新/重启只读持久计数",
+  ledger: "计数口径：与台账同事务维护的持久计数（刷新不重扫）",
+  absent: "计数口径：库文件已移走，旧数已撤下",
+};
+
 function renderShards(shards) {
   for (const s of shards) {
     $(`#${s.name}-events`).textContent = s.exists ? `${s.events} 条` : "库文件已移走";
     $(`#${s.name}-bytes`).textContent = s.exists ? fmtBytes(s.total_bytes) : "—（已合并）";
     $(`#${s.name}-filesize`).textContent = s.exists ? fmtBytes(s.file_bytes) : "—";
+    const srcEl = $(`#${s.name}-stats-src`);
+    if (srcEl) {
+      srcEl.textContent = s.exists
+        ? (STATS_SOURCE_TEXT[s.stats_source] || "计数口径：已提交台账持久计数")
+        : STATS_SOURCE_TEXT.absent;
+      srcEl.className = `shard-stats-src stats-src-${escapeHtml(s.stats_source || "unknown")}`;
+    }
     const statusEl = $(`#${s.name}-status`);
     const [txt, cls] = SHARD_STATUS_TEXT[s.status] || [`状态：${s.status}`, ""];
     statusEl.textContent = txt;

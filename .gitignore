@@ -16,6 +16,9 @@ venv/
 *.log
 .DS_Store
 
+# 可选 jsdom 页面冒烟依赖（scripts/jsdom_smoke.js）
+node_modules/
+
 # 编辑器
 .vscode/
 .idea/

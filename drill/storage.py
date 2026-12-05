@@ -8,7 +8,13 @@ coordinator.db 保存退役状态机与路由模式，独立于任何分片库�
 * 每条增量带客户端事件 ID（event_id），分片内主键去重；
 * 总量查询对两份（或退役后保留的一份）库做跨片 event_id 去重，
   同一已入账增量无论被重放/转发多少次，只计一次；
-* 只有事务提交后的增量才算“已入账”，请求超时/回滚的行不会出现。
+* 只有事务提交后的增量才算“已入账”，请求超时/回滚的行不会出现；
+* 分片卡片的“事件数 / 字节合计”取自每库的 ``shard_stats`` 持久计数表：
+  该表与 ``increments`` 台账在**同一个 SQLite 事务**内更新，因此两个数
+  永远对应同一份已提交台账；合并事务回滚时计数一并回滚，合并实际跳过的
+  同号记录只按“真实插入增量”加数。旧数据卷首次接入时对台账做一次
+  全量补齐（backfill）并落盘，此后刷新与进程重启都只读取计数行，
+  不再扫描 ``increments``。
 """
 
 from __future__ import annotations
@@ -48,6 +54,18 @@ CREATE TABLE IF NOT EXISTS increments (
 );
 CREATE INDEX IF NOT EXISTS idx_increments_artifact ON increments(artifact);
 CREATE INDEX IF NOT EXISTS idx_increments_created ON increments(created_at);
+
+-- 分片卡片计数台账：每个分片库一行（id 恒为 1）。
+-- 与 increments 的写入/合并处于同一事务，提交即一致、回滚即撤销。
+-- source 记录计数基线的来历：initialized=空库初始化；backfill=旧卷首次
+-- 接入时一次性全量补齐；ledger=未经 init 直接写入时建立的计数行。
+CREATE TABLE IF NOT EXISTS shard_stats (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    events       INTEGER NOT NULL DEFAULT 0 CHECK (events >= 0),
+    total_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (total_bytes >= 0),
+    source       TEXT NOT NULL DEFAULT 'initialized',
+    updated_at   TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -59,6 +77,9 @@ class ShardDB:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / f"shard_{name}.db"
         self._write_lock = threading.Lock()
+        # 诊断计数：本进程内对 increments 做全量聚合扫描的次数。
+        # 正常路径只在“旧卷首次补齐”时 +1；卡片刷新/重启后的读取不走扫描。
+        self.stats_scans = 0
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -79,6 +100,59 @@ class ShardDB:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
             conn.executescript(_INCREMENT_SCHEMA)
+            self._reconcile_stats_locked(conn)
+
+    def _reconcile_stats_locked(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        """确保 ``shard_stats`` 单例行存在且与台账一致。
+
+        若计数行已存在，直接返回（刷新/重启的常规路径，**不扫描**
+        ``increments``）；若不存在（典型：旧版本数据卷里只有
+        ``increments``），则对已提交台账做一次 COUNT/SUM 全量补齐并
+        写入计数行——调用方事务提交后即持久化，此后重启无需再扫。
+        """
+        row = conn.execute(
+            "SELECT events, total_bytes, source FROM shard_stats WHERE id = 1"
+        ).fetchone()
+        if row is not None:
+            return {
+                "events": int(row["events"]),
+                "total_bytes": int(row["total_bytes"]),
+                "source": str(row["source"]),
+            }
+        agg = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM increments"
+        ).fetchone()
+        events = int(agg["c"])
+        total_bytes = int(agg["b"])
+        source = "backfill" if events > 0 else "initialized"
+        self.stats_scans += 1
+        conn.execute(
+            "INSERT INTO shard_stats (id, events, total_bytes, source, updated_at) "
+            "VALUES (1, ?, ?, ?, ?)",
+            (events, total_bytes, source, now_iso()),
+        )
+        return {"events": events, "total_bytes": total_bytes, "source": source}
+
+    @staticmethod
+    def _bump_stats(
+        conn: sqlite3.Connection, events_delta: int, bytes_delta: int
+    ) -> None:
+        """在当前事务内按“实际新增行数/字节”累加持久计数。
+
+        UPSERT 的增量参数就是本次事务真实插入的量；合并时被
+        ``INSERT OR IGNORE`` 跳过的同号记录不会传入，故不加数。
+        """
+        conn.execute(
+            """
+            INSERT INTO shard_stats (id, events, total_bytes, source, updated_at)
+            VALUES (1, ?, ?, 'ledger', ?)
+            ON CONFLICT(id) DO UPDATE SET
+                events = shard_stats.events + excluded.events,
+                total_bytes = shard_stats.total_bytes + excluded.total_bytes,
+                updated_at = excluded.updated_at
+            """,
+            (int(events_delta), int(bytes_delta), now_iso()),
+        )
 
     def exists(self) -> bool:
         return self.path.exists()
@@ -106,6 +180,8 @@ class ShardDB:
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (event_id, artifact, int(byte_count), note, client_ts, entry, now_iso()),
                     )
+                    # 计数与台账行同一事务：提交后卡片才能看到；回滚则一起撤销。
+                    self._bump_stats(conn, 1, int(byte_count))
                 return "inserted", None
             except sqlite3.IntegrityError:
                 existing = self.get_event(event_id)
@@ -130,6 +206,11 @@ class ShardDB:
             return [dict(r) for r in rows]
 
     def stats(self) -> dict[str, Any]:
+        """卡片用计数：直接读 ``shard_stats`` 单行（O(1)，不扫台账）。
+
+        返回的 events/total_bytes 与该库已提交台账同源同事务维护。
+        若计数行意外缺失（例如绕过 init 直接使用），在此做一次补齐。
+        """
         if not self.path.exists():
             return {
                 "exists": False,
@@ -137,17 +218,28 @@ class ShardDB:
                 "total_bytes": 0,
                 "file_bytes": 0,
                 "path": str(self.path),
+                "stats_source": "absent",
             }
         with self.connection() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM increments"
+                "SELECT events, total_bytes, source FROM shard_stats WHERE id = 1"
             ).fetchone()
+            if row is None:
+                cached = self._reconcile_stats_locked(conn)
+            else:
+                cached = {
+                    "events": int(row["events"]),
+                    "total_bytes": int(row["total_bytes"]),
+                    "source": str(row["source"]),
+                }
+            file_bytes = self.path.stat().st_size
         return {
             "exists": True,
-            "events": int(row["c"]),
-            "total_bytes": int(row["b"]),
-            "file_bytes": self.path.stat().st_size,
+            "events": cached["events"],
+            "total_bytes": cached["total_bytes"],
+            "file_bytes": file_bytes,
             "path": str(self.path),
+            "stats_source": cached["source"],
         }
 
     def merge_from(
@@ -155,12 +247,17 @@ class ShardDB:
         src: "ShardDB",
         fault: Optional[str] = None,
         abort_check: Optional[Callable[[], bool]] = None,
+        hold_before_commit: Optional[Callable[[], None]] = None,
     ) -> dict[str, int]:
         """把 ``src`` 的全部已入账增量幂等合并进本库（单事务）。
 
         * ``fault="merge"``：在插入后、提交前抛出 RetirementFault，事务回滚；
         * ``abort_check`` 返回 True 时同样中止并回滚；
-        * 重复 event_id 用 INSERT OR IGNORE 跳过，保证合并不产生重复。
+        * ``hold_before_commit``：在所有写入/计数更新完成后、提交前调用，
+          供测试确定性地制造“合并事务未提交”窗口（调用方应阻塞至放行）；
+        * 重复 event_id 用 INSERT OR IGNORE 跳过，保证合并不产生重复；
+        * ``shard_stats`` 与合并写入同事务按**真实插入增量**累加：
+          被跳过的同号记录不增加事件数/字节数；故障回滚时计数一并回滚。
         """
         self.init_schema()
         conn = sqlite3.connect(str(self.path), timeout=10.0)
@@ -172,9 +269,9 @@ class ShardDB:
                 conn.execute("SELECT COUNT(*) AS c FROM srcdb.increments").fetchone()["c"]
             )
             conn.execute("BEGIN IMMEDIATE")
-            before = int(
-                conn.execute("SELECT COUNT(*) AS c FROM increments").fetchone()["c"]
-            )
+            before = conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM increments"
+            ).fetchone()
             conn.execute(
                 """
                 INSERT OR IGNORE INTO increments
@@ -183,15 +280,26 @@ class ShardDB:
                 FROM srcdb.increments
                 """
             )
-            after = int(
-                conn.execute("SELECT COUNT(*) AS c FROM increments").fetchone()["c"]
-            )
+            after = conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM increments"
+            ).fetchone()
+            inserted_events = int(after["c"]) - int(before["c"])
+            inserted_bytes = int(after["b"]) - int(before["b"])
+            # 只按真实落入本库的行更新计数；跳过的同号记录 delta=0。
+            if inserted_events > 0 or inserted_bytes != 0:
+                self._bump_stats(conn, inserted_events, inserted_bytes)
             if fault == "merge":
                 raise RetirementFault("注入故障：合并写入在提交前失败，合并事务已回滚")
             if abort_check is not None and abort_check():
                 raise RetirementFault("切换收到中止请求：合并事务回滚")
+            if hold_before_commit is not None:
+                hold_before_commit()
             conn.commit()
-            return {"source_events": src_count, "inserted": after - before}
+            return {
+                "source_events": src_count,
+                "inserted": inserted_events,
+                "inserted_bytes": inserted_bytes,
+            }
         except Exception:
             try:
                 conn.rollback()

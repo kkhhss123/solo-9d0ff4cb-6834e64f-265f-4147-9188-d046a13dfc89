@@ -388,10 +388,15 @@ class RetirementManager:
             self._set_phase(op_id, "merging")
             op = self.coord.get_op(op_id)
             assert op is not None
+            hold_ms = max(0, int(getattr(self.config, "merge_hold_ms", 0) or 0))
+            hold_hook = (
+                (lambda: time.sleep(hold_ms / 1000.0)) if hold_ms > 0 else None
+            )
             merge_info = self.store.shards[op["retained"]].merge_from(
                 self.store.shards[op["target"]],
                 fault="merge" if inject_failure and fail_stage == "merge" else None,
                 abort_check=event.is_set if event is not None else None,
+                hold_before_commit=hold_hook,
             )
             if event is not None and event.is_set():
                 raise RetirementFault("收到中止请求：合并完成后切流前中止，恢复双分片")
@@ -468,6 +473,7 @@ class RetirementManager:
                 "switch_delay_ms": self.config.switch_delay_ms,
                 "default_wait_timeout_ms": self.config.default_wait_timeout_ms,
                 "max_wait_timeout_ms": self.config.max_wait_timeout_ms,
+                "merge_hold_ms": getattr(self.config, "merge_hold_ms", 0),
             },
             "data_dir": str(self.config.data_dir),
             "archive_dir": str(self.config.archive_dir),
@@ -483,3 +489,19 @@ class RetirementManager:
             if retained in SHARD_NAMES:
                 return (retained,)
         return SHARD_NAMES
+
+    def write_shard_for_entry(self, entry: str) -> str:
+        """演示/种子流量选择物理写入库（不做切换等待）。
+
+        退役生效后所有入口的流量都落保留库——即使原始入口对应库已被
+        移走，也绝不能把已归档的退役库文件重新创建出来；``entry`` 列
+        仍保留原始入口，用于贡献条统计。dual 模式下落本入口库。
+        """
+        if entry not in SHARD_NAMES:
+            return "b"
+        mode = self.coord.get_kv("routing_mode", "dual") or "dual"
+        if mode == "retired":
+            retained = self.coord.get_kv("retained_shard")
+            if retained in SHARD_NAMES:
+                return retained
+        return entry

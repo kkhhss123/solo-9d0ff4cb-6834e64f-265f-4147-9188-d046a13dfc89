@@ -50,6 +50,7 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
             switch_delay_ms=config.switch_delay_ms,
             default_wait_timeout_ms=config.default_wait_timeout_ms,
             max_wait_timeout_ms=config.max_wait_timeout_ms,
+            merge_hold_ms=config.merge_hold_ms,
         )
     config.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -288,14 +289,23 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
             entry = SHARD_NAMES[i % 2]
             event_id = f"evt-seed-{i+1:03d}-{batch}"
             # 重置后重复 seed 时用固定 ID 触发幂等，不会重复计数。
-            outcome, _ = store.shards[entry].insert(
+            # 退役移库后种子流量也走路由：全部写保留库，避免重建已移走的库文件。
+            physical = manager.write_shard_for_entry(entry)
+            outcome, _ = store.shards[physical].insert(
                 event_id=event_id,
                 artifact=artifact,
                 byte_count=base + rng.randint(-50_000, 50_000),
                 note="示例流量",
                 entry=entry,
             )
-            created.append({"event_id": event_id, "entry": entry, "outcome": outcome})
+            created.append(
+                {
+                    "event_id": event_id,
+                    "entry": entry,
+                    "physical_shard": physical,
+                    "outcome": outcome,
+                }
+            )
         return jsonify({"ok": True, "created": created, "state": manager.snapshot()}), 201
 
     @app.post("/api/admin/reset")

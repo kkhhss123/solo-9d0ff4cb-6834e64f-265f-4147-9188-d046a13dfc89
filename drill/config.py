@@ -33,6 +33,9 @@ class Config:
     switch_delay_ms: int = 1200
     default_wait_timeout_ms: int = 4000
     max_wait_timeout_ms: int = 30000
+    # 自测/演练钩子：合并事务在提交前额外持有写事务的毫秒数，
+    # 用于确定性观察“合并未提交时卡片仍显示已提交数值”。默认 0（不等待）。
+    merge_hold_ms: int = 0
 
     @property
     def archive_dir(self) -> Path:
@@ -53,4 +56,5 @@ def load_config() -> Config:
         port=port,
         switch_delay_ms=_env_int("DRILL_SWITCH_DELAY_MS", 1200),
         default_wait_timeout_ms=_env_int("DRILL_WAIT_TIMEOUT_MS", 4000),
+        merge_hold_ms=_env_int("DRILL_MERGE_HOLD_MS", 0),
     )

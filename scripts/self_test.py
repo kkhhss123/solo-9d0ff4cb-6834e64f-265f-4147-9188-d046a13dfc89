@@ -89,15 +89,24 @@ class Checker:
 class Server:
     """管理一个真实的 Flask 子进程及其临时数据目录。"""
 
-    def __init__(self, scenario: str, keep_data: bool = False):
+    def __init__(
+        self,
+        scenario: str,
+        keep_data: bool = False,
+        env_extra: dict | None = None,
+        legacy_volumes: bool = False,
+    ):
         self.scenario = scenario
         self.data_dir = Path(tempfile.mkdtemp(prefix=f"drill-selftest-{scenario}-", dir="/tmp"))
         self.keep_data = keep_data
+        self.env_extra = env_extra or {}
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.log_path = self.data_dir / "server.log"
         self.proc: subprocess.Popen | None = None
         self._log_fh = None
+        if legacy_volumes:
+            seed_legacy_volumes(self.data_dir)
         self._start()
 
     def _start(self):
@@ -106,6 +115,7 @@ class Server:
         env["DRILL_PORT"] = str(self.port)
         env["DRILL_HOST"] = "127.0.0.1"
         env["PYTHONUNBUFFERED"] = "1"
+        env.update(self.env_extra)
         self._log_fh = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
             [PY, "-m", "drill.server"],
@@ -223,6 +233,90 @@ def db_rows(data_dir: Path, shard: str):
         return [{"event_id": r[0], "artifact": r[1], "bytes": int(r[2]), "entry": r[3]} for r in rows]
     finally:
         con.close()
+
+
+# 旧版本（引入 shard_stats 持久计数之前）的分片台账结构。
+_LEGACY_SCHEMA = """
+CREATE TABLE increments (
+    event_id   TEXT NOT NULL PRIMARY KEY,
+    artifact   TEXT NOT NULL,
+    bytes      INTEGER NOT NULL CHECK (bytes >= 0),
+    note       TEXT NOT NULL DEFAULT '',
+    client_ts  TEXT NOT NULL DEFAULT '',
+    entry      TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX idx_increments_artifact ON increments(artifact);
+CREATE INDEX idx_increments_created ON increments(created_at);
+"""
+
+LEGACY_ROWS = {
+    "a": [
+        ("legacy-a1", "legacy-art", 1000, "旧卷历史", "", "a", "2026-11-01T00:00:00Z"),
+        ("legacy-a2", "legacy-art", 2500, "旧卷历史", "", "a", "2026-11-02T00:00:00Z"),
+        ("legacy-a3", "other-art", 700, "", "", "a", "2026-11-03T00:00:00Z"),
+    ],  # 3 条 / 4200 B
+    "b": [
+        ("legacy-b1", "legacy-art", 4000, "", "", "b", "2026-11-01T01:00:00Z"),
+        ("legacy-b2", "legacy-art", 800, "", "", "b", "2026-11-02T01:00:00Z"),
+    ],  # 2 条 / 4800 B
+}
+
+
+def seed_legacy_volumes(data_dir: Path) -> None:
+    """在服务启动前写入两份“旧数据卷”：只有 increments，没有 shard_stats。"""
+    for shard, rows in LEGACY_ROWS.items():
+        path = data_dir / f"shard_{shard}.db"
+        con = sqlite3.connect(str(path), timeout=10)
+        try:
+            con.executescript(_LEGACY_SCHEMA)
+            con.executemany(
+                "INSERT INTO increments "
+                "(event_id, artifact, bytes, note, client_ts, entry, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+
+def card_of(snap: dict, name: str) -> dict:
+    return next(x for x in snap["shards"] if x["name"] == name)
+
+
+def poll_card_during_phase(s: Server, op_id: str, watch_phase: str, card_name: str,
+                           deadline_s: float = 12.0, interval: float = 0.08):
+    """轮询 /api/state，收集指定阶段内某张卡片的 (events, bytes) 样本。
+
+    返回 ``(samples, phase_samples, statuses)``：samples 为全部采样
+    ``(phase, events, bytes)``，phase_samples 仅含 watch_phase 阶段的卡片
+    计数，statuses 为 /api/state 的 HTTP 状态。
+
+    注意：状态机的 phase 在合并提交后、op 行更新为 completed 前仍可能短暂
+    显示 merging（数毫秒尾窗），此时卡片已可见提交后的新值；因此调用方应
+    对“保持窗口前段”的连续样本做断言（保持钩子在提交前阻塞足够久），
+    而不是要求所有 phase=merging 标签的样本都是旧值。
+    """
+    samples: list[tuple] = []
+    phase_samples: list[tuple[int, int]] = []
+    statuses: list[int] = []
+    deadline = time.time() + deadline_s
+    while time.time() < deadline:
+        status, snap = http("GET", s.base, "/api/state", timeout=5)
+        statuses.append(status)
+        card = card_of(snap, card_name)
+        active = snap.get("active_op")
+        phase = active["phase"] if active else (snap.get("latest_op") or {}).get("phase")
+        point = (phase, int(card["events"]), int(card["total_bytes"]))
+        samples.append(point)
+        if phase == watch_phase:
+            phase_samples.append((int(card["events"]), int(card["total_bytes"])))
+        op_now = s.get_op(op_id)
+        if op_now is not None and op_now["phase"] in ("completed", "failed"):
+            break
+        time.sleep(interval)
+    return samples, phase_samples, statuses
 
 
 def alpha_total_api(s: Server, artifact: str = "alpha"):
@@ -367,6 +461,16 @@ def scenario_switch_success(s: Server, c: Checker):
     q = alpha_total_api(s)
     c.check(q["total_bytes"] == 530, "重放后总量仍为 530")
 
+    # 分片卡片计数取自持久计数表：移库前 A=自身 2 行/150B；
+    # B=自有 7 行 + 合并副本 2 行 = 9 行/1030B（含 gamma 500）。
+    snap_cards = s.req("GET", "/api/state")
+    ca0 = card_of(snap_cards, "a")
+    cb0 = card_of(snap_cards, "b")
+    c.check((ca0["events"], ca0["total_bytes"]) == (2, 150),
+            f"移库前 A 卡片按本库实存=2/150（实际 {ca0['events']}/{ca0['total_bytes']}）")
+    c.check((cb0["events"], cb0["total_bytes"]) == (9, 1030),
+            f"移库前 B 卡片含合并副本=9/1030（实际 {cb0['events']}/{cb0['total_bytes']}）")
+
     # 存储层对照：朴素 UNION ALL 会把合并副本算两遍；按 event_id 去重才是 530
     rows_a = db_rows(s.data_dir, "a")
     rows_b = db_rows(s.data_dir, "b")
@@ -397,7 +501,8 @@ def scenario_switch_success(s: Server, c: Checker):
     sa = next(x for x in snap["shards"] if x["name"] == "a")
     sb = next(x for x in snap["shards"] if x["name"] == "b")
     c.check(sa["exists"] is False and sa["status"] == "retired_detached", "重启后 A 分片显示已移走/DETACHED，服务不报错")
-    c.check(sb["exists"] is True and sb["events"] >= 8, f"重启后保留库 B 仍在且含合并历史（events={sb['events']}）")
+    c.check(sb["exists"] is True and (sb["events"], sb["total_bytes"]) == (9, 1030),
+            f"重启后保留库 B 的持久计数仍为 9/1030（含合并历史，实际 {sb['events']}/{sb['total_bytes']} src={sb.get('stats_source')}）")
 
     q = alpha_total_api(s)
     c.check(q["total_bytes"] == 530 and q["unique_events"] == 8,
@@ -409,6 +514,10 @@ def scenario_switch_success(s: Server, c: Checker):
     q = alpha_total_api(s)
     c.check(q["total_bytes"] == 540 and q["unique_events"] == 10,
             f"重启后继续上报，alpha=540、事件=10（实际 {q['total_bytes']}/{q['unique_events']}）")
+    snap_post = s.req("GET", "/api/state")
+    sb_post = card_of(snap_post, "b")
+    c.check((sb_post["events"], sb_post["total_bytes"]) == (11, 1040),
+            f"重启后新入账随事务递增，B 卡片=11/1040（实际 {sb_post['events']}/{sb_post['total_bytes']}）")
 
     # 被移走的退役库文件本身完好，仍可独立打开核对历史
     archive_rows = _open_archive_alpha(archives[0])
@@ -497,6 +606,16 @@ def scenario_failure(s: Server, c: Checker):
     c.check(not ({"s3-a1", "s3-pause", "s3-after-paused-fail"} & ids_b),
             "失败的合并事务已回滚：A 历史副本未进入 B")
 
+    # 卡片计数同样事务化：合并回滚后 B 卡片只能有自身 2 条/2077B，
+    # A 卡片为自身 5 条/1693B——回滚的合并记录不得计入任何计数。
+    snap_rb = s.req("GET", "/api/state")
+    ca_rb = card_of(snap_rb, "a")
+    cb_rb = card_of(snap_rb, "b")
+    c.check((ca_rb["events"], ca_rb["total_bytes"]) == (5, 1693),
+            f"合并回滚后 A 卡片=自身 5/1693（实际 {ca_rb['events']}/{ca_rb['total_bytes']}）")
+    c.check((cb_rb["events"], cb_rb["total_bytes"]) == (2, 2077),
+            f"合并回滚后 B 卡片不含回滚副本=2/2077（实际 {cb_rb['events']}/{cb_rb['total_bytes']}）")
+
     # 重放 redirect 事件仍去重
     st, d = http("POST", s.base, "/api/report",
                  {"entry": "a", "artifact": "alpha", "bytes": 77, "event_id": "s3-redir"})
@@ -520,6 +639,13 @@ def scenario_failure(s: Server, c: Checker):
     q = alpha_total_api(s)
     c.check(q["total_bytes"] == 3783 and q["unique_events"] == 8,
             f"再退役成功后 alpha=3783/8（实际 {q['total_bytes']}/{q['unique_events']}）")
+    snap_ok = s.req("GET", "/api/state")
+    ca_ok = card_of(snap_ok, "a")
+    cb_ok = card_of(snap_ok, "b")
+    c.check((ca_ok["events"], ca_ok["total_bytes"]) == (5, 1693),
+            f"再退役成功后 A 卡片仍为自身实存 5/1693（实际 {ca_ok['events']}/{ca_ok['total_bytes']}）")
+    c.check((cb_ok["events"], cb_ok["total_bytes"]) == (8, 3783),
+            f"再退役成功后 B 卡片=自有 3 条 + 合并 5 条=8/3783，计数与台账同源（实际 {cb_ok['events']}/{cb_ok['total_bytes']}）")
     s.req("POST", f"/api/retire/{op3['id']}/detach", {})
     c.check(not (s.data_dir / "shard_a.db").exists(), "第二次退役成功后 A 库可移走")
     q = alpha_total_api(s)
@@ -562,12 +688,216 @@ def scenario_abort_window(s: Server, c: Checker):
             f"中止场景总量 delta=109/2（实际 {q['total_bytes']}/{q['unique_events']}）")
     rows_a = db_rows(s.data_dir, "a") or []
     c.check("s4-wait" in {r["event_id"] for r in rows_a}, "等待上报在回滚后物理写入 A 库")
+    snap_ab = s.req("GET", "/api/state")
+    ca_ab = card_of(snap_ab, "a")
+    cb_ab = card_of(snap_ab, "b")
+    c.check((ca_ab["events"], ca_ab["total_bytes"]) == (2, 109),
+            f"中止场景 A 卡片=2/109（实际 {ca_ab['events']}/{ca_ab['total_bytes']}）")
+    c.check((cb_ab["events"], cb_ab["total_bytes"]) == (0, 0),
+            f"从未使用的 B 卡片保持空账 0/0（实际 {cb_ab['events']}/{cb_ab['total_bytes']}）")
 
     # 活动操作互斥：paused 未结束时不能再开一个退役
     op2 = s.req("POST", "/api/retire/start", {"target": "a"})["op"]
     status, data = http("POST", s.base, "/api/retire/start", {"target": "b"})
     c.check(status == 409 and data.get("code") == "RETIREMENT_STATE", "存在活动退役时再次 start 返回 409")
     s.req("POST", f"/api/retire/{op2['id']}/fail", {})
+
+
+def scenario_cutover_retry(s: Server, c: Checker):
+    """场景 5：合并已提交、切流提交注入失败 -> 两库按实存显示；重试跳过同号不加数。
+
+    该 Server 通过 DRILL_MERGE_HOLD_MS=2000 让合并事务在提交前持有写事务
+    2s，从而可以在真实 HTTP 栈上轮询卡片，验证“合并未提交时卡片仍刷新、
+    且保持窗口前段只显示已提交数值”。
+    """
+    print("\n=== 场景 5：合并提交后切流失败 × 卡片实存口径 × 故障重试跳过同号 ===")
+    for eid, entry, n in [
+        ("s5-a1", "a", 100), ("s5-a2", "a", 200), ("s5-a3", "a", 300),
+        ("s5-b1", "b", 50),
+    ]:
+        s.req("POST", "/api/report",
+              {"entry": entry, "artifact": "cut", "bytes": n, "event_id": eid})
+
+    snap = s.req("GET", "/api/state")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check((ca["events"], ca["total_bytes"]) == (3, 600),
+            f"基线卡片 A=3/600（实际 {ca['events']}/{ca['total_bytes']}）")
+    c.check((cb["events"], cb["total_bytes"]) == (1, 50),
+            f"基线卡片 B=1/50（实际 {cb['events']}/{cb['total_bytes']}）")
+
+    # 第一次退役：合并正常提交，随后在“切流状态提交”点注入故障 -> 回滚 dual。
+    op = s.req("POST", "/api/retire/start", {"target": "a"})["op"]
+    op_id = op["id"]
+    s.req("POST", f"/api/retire/{op_id}/resume",
+          {"switch_delay_ms": 300, "inject_failure": True, "fail_stage": "cutover"})
+
+    _samples, merging, state_statuses = poll_card_during_phase(s, op_id, "merging", "b")
+    c.check(all(st == 200 for st in state_statuses),
+            f"合并窗口内 /api/state 每次刷新都返回 200（状态码集合 {sorted(set(state_statuses))}）")
+    c.check(len(merging) >= 5, f"合并未提交保持窗口采集到 {len(merging)} 个 merging 卡片样本（应 ≥5）")
+    c.check(len(merging) >= 5 and all(v == (1, 50) for v in merging[:5]),
+            f"合并事务未提交的保持窗口前段，B 卡片连续 5 次显示已提交值 1/50（merging 样本 {sorted(set(merging))}）")
+    c.check(merging.count((1, 50)) >= 5,
+            f"整个 merging 标签窗口内至少 5 次读到合并前已提交值 1/50（实际 {merging.count((1, 50))} 次）")
+
+    op_done = s.wait_phase(op_id)
+    c.require(op_done["phase"] == "failed" and "切流" in (op_done.get("error") or ""),
+              f"合并提交后切流故障使操作 failed（{op_done.get('error')}）")
+    snap = s.req("GET", "/api/state")
+    c.check(snap["mode"] == "dual", "切流失败回滚后模式恢复 dual")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check((ca["events"], ca["total_bytes"]) == (3, 600),
+            f"切流失败后 A 按本库实存显示 3/600（实际 {ca['events']}/{ca['total_bytes']}）")
+    c.check((cb["events"], cb["total_bytes"]) == (4, 650),
+            f"合并已提交：B 按本库实存显示 4/650（自有 50 + 合并 600；实际 {cb['events']}/{cb['total_bytes']}）")
+    rows_a = db_rows(s.data_dir, "a") or []
+    rows_b = db_rows(s.data_dir, "b") or []
+    c.check(len(rows_a) == 3 and len(rows_b) == 4,
+            f"物理台账对照 A=3 行、B=4 行（实际 A={len(rows_a)} B={len(rows_b)}）")
+
+    # 回滚为双分片后，A 入口新增一条；重试退役时只有这个新号需要合并。
+    r = s.req("POST", "/api/report",
+              {"entry": "a", "artifact": "cut", "bytes": 70, "event_id": "s5-a4"})
+    c.check(r["routed_to"] == "a", "切流失败回滚后新上报写回 A 本库")
+    snap = s.req("GET", "/api/state")
+    ca = card_of(snap, "a")
+    c.check((ca["events"], ca["total_bytes"]) == (4, 670),
+            f"新增后 A 卡片=4/670（实际 {ca['events']}/{ca['total_bytes']}）")
+
+    # 故障重试：第二次退役（无注入），合并同样有提交前保持窗口。
+    op2 = s.req("POST", "/api/retire/start", {"target": "a"})["op"]
+    op2_id = op2["id"]
+    s.req("POST", f"/api/retire/{op2_id}/resume", {"switch_delay_ms": 100})
+    _samples2, merging2, statuses2 = poll_card_during_phase(s, op2_id, "merging", "b")
+    c.check(all(st == 200 for st in statuses2),
+            f"重试合并窗口内 /api/state 每次刷新都返回 200（状态码集合 {sorted(set(statuses2))}）")
+    c.check(len(merging2) >= 5, f"重试合并窗口采集到 {len(merging2)} 个 merging 样本（应 ≥5）")
+    c.check(all(v == (4, 650) for v in merging2[:5]),
+            f"重试合并未提交的保持窗口前段，B 卡片连续 5 次显示已提交值 4/650（merging 样本 {sorted(set(merging2))}）")
+    c.check(merging2.count((4, 650)) >= 5,
+            f"重试 merging 窗口内至少 5 次读到合并前已提交值 4/650（实际 {merging2.count((4, 650))} 次）")
+
+    op2_done = s.wait_phase(op2_id)
+    c.require(op2_done["phase"] == "completed",
+              f"故障重试后退役成功（{op2_done.get('error')}）")
+    m2 = (op2_done.get("detail") or {}).get("merge") or {}
+    c.check(m2.get("source_events") == 4 and m2.get("inserted") == 1
+            and m2.get("inserted_bytes") == 70,
+            f"重试合并源 4 条、仅新号 s5-a4 实际插入 1 条/70B，3 个同号跳过（merge={m2}）")
+
+    snap = s.req("GET", "/api/state")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check((ca["events"], ca["total_bytes"]) == (4, 670),
+            f"重试后 A 卡片仍是自身实存 4/670（实际 {ca['events']}/{ca['total_bytes']}）")
+    c.check((cb["events"], cb["total_bytes"]) == (5, 720),
+            f"重试跳过的同号记录不加数：B 卡片=5/720（实际 {cb['events']}/{cb['total_bytes']}）")
+    rows_b = db_rows(s.data_dir, "b") or []
+    c.check(len(rows_b) == 5 and sum(int(r["bytes"]) for r in rows_b) == 720,
+            f"B 物理台账 5 行/720B 与卡片计数一致（实际 {len(rows_b)} 行）")
+    _, q = http("GET", s.base, "/api/totals?artifact=cut")
+    c.check(q["total_bytes"] == 720 and q["unique_events"] == 5,
+            f"dual 跨片去重权威总量 cut=720/5（实际 {q['total_bytes']}/{q['unique_events']}）")
+
+    # 移库 + 真实重启：持久计数随卷恢复，A 卡片撤下旧数。
+    s.req("POST", f"/api/retire/{op2_id}/detach", {})
+    c.check(not (s.data_dir / "shard_a.db").exists(), "重试成功后 A 库移走归档")
+    s.restart()
+    snap = s.req("GET", "/api/state")
+    c.check(snap["mode"] == "retired" and snap["retained_shard"] == "b",
+            f"重试流程移库+重启后恢复 retired、保留 B（mode={snap['mode']}）")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check(ca["exists"] is False, "重启后 A 卡片标记库文件已移走")
+    c.check((cb["events"], cb["total_bytes"]) == (5, 720),
+            f"重启后 B 持久计数仍为 5/720（实际 {cb['events']}/{cb['total_bytes']} src={cb.get('stats_source')}）")
+    r = s.req("POST", "/api/report",
+              {"entry": "a", "artifact": "cut", "bytes": 10, "event_id": "s5-post"})
+    c.check(r["routed_to"] == "b", "重启后两入口新上报继续写入保留 B")
+    snap = s.req("GET", "/api/state")
+    cb = card_of(snap, "b")
+    c.check((cb["events"], cb["total_bytes"]) == (6, 730),
+            f"重启后新入账使 B 卡片递增到 6/730（实际 {cb['events']}/{cb['total_bytes']}）")
+
+    # 页面“生成示例流量”在退役移库+重启后也必须路由到保留库，
+    # 不得把已移走的 shard_a.db 重建为空库。
+    st_seed, d_seed = http("POST", s.base, "/api/seed", {})
+    c.check(st_seed == 201 and all(x.get("physical_shard") == "b" for x in d_seed.get("created", [])),
+            f"retired+detach 后 /api/seed 201 且 6 条全部物理落 B（status={st_seed}）")
+    c.check(not (s.data_dir / "shard_a.db").exists(),
+            "seed 没有重建已移走的 shard_a.db")
+    snap = s.req("GET", "/api/state")
+    cb = card_of(snap, "b")
+    c.check(cb["events"] == 12,
+            f"6 条示例全部计入保留 B 卡片=12（实际 {cb['events']}）")
+
+
+def scenario_legacy_stats(s: Server, c: Checker):
+    """场景 6：旧数据卷（无 shard_stats）首次接入补齐 → 重启不重扫 → 重置空账。"""
+    print("\n=== 场景 6：旧卷首次接入补齐统计 × 重启持久 × 重置从空账起 ===")
+    snap = s.req("GET", "/api/state")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check(ca["exists"] and (ca["events"], ca["total_bytes"]) == (3, 4200)
+            and ca.get("stats_source") == "backfill",
+            f"旧卷 A 首次接入卡片按台账一次性补齐=3/4200、source=backfill（实际 {ca['events']}/{ca['total_bytes']}/{ca.get('stats_source')}）")
+    c.check(cb["exists"] and (cb["events"], cb["total_bytes"]) == (2, 4800)
+            and cb.get("stats_source") == "backfill",
+            f"旧卷 B 首次接入卡片补齐=2/4800、source=backfill（实际 {cb['events']}/{cb['total_bytes']}/{cb.get('stats_source')}）")
+
+    for name, exp_events, exp_bytes in (("a", 3, 4200), ("b", 2, 4800)):
+        con = sqlite3.connect(f"file:{s.data_dir}/shard_{name}.db?mode=ro", uri=True, timeout=5)
+        try:
+            stat_row = con.execute(
+                "SELECT events, total_bytes, source FROM shard_stats WHERE id = 1"
+            ).fetchone()
+            ledger = con.execute(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM increments"
+            ).fetchone()
+        finally:
+            con.close()
+        c.check(tuple(stat_row[:2]) == (exp_events, exp_bytes) and stat_row[2] == "backfill"
+                and tuple(int(x) for x in ledger) == (exp_events, exp_bytes),
+                f"shard_{name}.db 内 shard_stats={tuple(stat_row[:2])} 与台账聚合 {tuple(ledger)} 一致且已落盘")
+
+    for _ in range(8):
+        snap = s.req("GET", "/api/state")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check((ca["events"], ca["total_bytes"]) == (3, 4200)
+            and (cb["events"], cb["total_bytes"]) == (2, 4800),
+            "连续 8 次刷新后旧卷卡片数值稳定（只读计数行）")
+
+    print("  … 重启服务进程，验证旧卷计数持久、无需再次补齐")
+    s.restart()
+    snap = s.req("GET", "/api/state")
+    c.check(snap["mode"] == "dual", "旧卷重启后控制面为 dual，服务正常")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check((ca["events"], ca["total_bytes"]) == (3, 4200)
+            and ca.get("stats_source") == "backfill",
+            f"重启后 A 计数仍为 3/4200、基线来源保留 backfill（实际 {ca['events']}/{ca['total_bytes']}/{ca.get('stats_source')}）")
+    c.check((cb["events"], cb["total_bytes"]) == (2, 4800)
+            and cb.get("stats_source") == "backfill",
+            f"重启后 B 计数仍为 2/4800（实际 {cb['events']}/{cb['total_bytes']}/{cb.get('stats_source')}）")
+
+    r = s.req("POST", "/api/report",
+              {"entry": "a", "artifact": "legacy-art", "bytes": 100, "event_id": "legacy-new"})
+    c.check(r["routed_to"] == "a" and r.get("duplicate") is False,
+            "旧卷重启后 A 入口新上报正常入账")
+    snap = s.req("GET", "/api/state")
+    ca = card_of(snap, "a")
+    c.check((ca["events"], ca["total_bytes"]) == (4, 4300),
+            f"重启后新入账随事务递增，A 卡片=4/4300（实际 {ca['events']}/{ca['total_bytes']}）")
+
+    s.req("POST", "/api/admin/reset", {})
+    snap = s.req("GET", "/api/state")
+    ca, cb = card_of(snap, "a"), card_of(snap, "b")
+    c.check(ca["exists"] and (ca["events"], ca["total_bytes"]) == (0, 0)
+            and cb["exists"] and (cb["events"], cb["total_bytes"]) == (0, 0),
+            f"重置后两库卡片从空账 0/0 起算（A {ca['events']}/{ca['total_bytes']}，B {cb['events']}/{cb['total_bytes']}）")
+    r = s.req("POST", "/api/report",
+              {"entry": "b", "artifact": "fresh-art", "bytes": 9, "event_id": "after-reset"})
+    c.check(r["routed_to"] == "b", "重置后上报正常写入 B")
+    snap = s.req("GET", "/api/state")
+    cb = card_of(snap, "b")
+    c.check((cb["events"], cb["total_bytes"]) == (1, 9),
+            f"重置后 B 卡片=1/9（实际 {cb['events']}/{cb['total_bytes']}）")
 
 
 # ------------------------------------------------------- external base smoke
@@ -635,14 +965,19 @@ def run_self_hosted() -> int:
     total_fail = 0
     total_pass = 0
     scenarios = [
-        ("basic", scenario_basic),
-        ("switch-success", scenario_switch_success),
-        ("failure-rollback", scenario_failure),
-        ("abort-window", scenario_abort_window),
+        ("basic", scenario_basic, {}),
+        ("switch-success", scenario_switch_success, {}),
+        ("failure-rollback", scenario_failure, {}),
+        ("abort-window", scenario_abort_window, {}),
+        # 合并提交前保持 2s，给“合并期间刷新卡片”的轮询留出确定性窗口。
+        ("cutover-retry", scenario_cutover_retry,
+         {"env_extra": {"DRILL_MERGE_HOLD_MS": "2000"}}),
+        # 预置旧 schema 数据卷，验证首次补齐 / 重启持久 / 重置空账。
+        ("legacy-volume", scenario_legacy_stats, {"legacy_volumes": True}),
     ]
-    for name, fn in scenarios:
+    for name, fn, server_kwargs in scenarios:
         c = Checker(name)
-        s = Server(name)
+        s = Server(name, **server_kwargs)
         try:
             fn(s, c)
         except Exception as exc:  # noqa: BLE001

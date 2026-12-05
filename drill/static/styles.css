@@ -90,6 +90,15 @@ code { background: #f1f5f9; border: 1px solid var(--line); border-radius: 6px; p
 .stat-label { font-size: .72rem; color: var(--ink-soft); }
 .shard-stats strong { font-size: 1.02rem; font-variant-numeric: tabular-nums; word-break: break-all; }
 .shard-status { margin-top: 12px; font-size: .8rem; font-weight: 600; }
+.shard-stats-src {
+  margin-top: 8px; font-size: .72rem; line-height: 1.45; color: var(--ink-soft);
+  background: #f8fafc; border: 1px dashed var(--line); border-radius: 8px;
+  padding: 5px 9px; font-variant-numeric: tabular-nums;
+}
+.shard-stats-src.stats-src-backfill { color: var(--amber); background: var(--amber-bg); border-color: #fcd34d; }
+.shard-stats-src.stats-src-absent { color: var(--muted); background: #f1f5f9; }
+.shard-stats-src.stats-src-initialized,
+.shard-stats-src.stats-src-ledger { color: var(--green); background: var(--green-bg); border-color: #bbf7d0; }
 .status-active { color: var(--green); }
 .status-switching_target { color: var(--amber); }
 .status-retired_pending_detach { color: var(--violet); }
